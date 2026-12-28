@@ -1,15 +1,19 @@
-name: Build AltServer
-on: [push]
+name: Build AltServer & AltStore IPA
+
+on:
+  push:
+  workflow_dispatch: # Allows manual trigger from GitHub Actions tab
 
 jobs:
   build:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Build AltServer
+      - name: 1. Build AltServer (macOS)
         run: |
           xcodebuild -workspace AltStore.xcworkspace \
             -scheme AltServer \
@@ -22,8 +26,67 @@ jobs:
             ENABLE_HARDENED_RUNTIME=NO \
             build
 
-      - name: Upload Build Artifact
+      - name: 2. Thin and Repackage libcurl.a (arm64)
+        run: |
+          mkdir -p o
+          lipo Dependencies/libcurl/libcurl.a -thin arm64 -output thin.a
+          (cd o && ar -x ../thin.a && chmod 644 *.o)
+          libtool -static -o Dependencies/libcurl/libcurl.a o/*.o
+          rm -rf o thin.a
+
+      - name: 3. Build AltStore (iOS)
+        run: |
+          xcodebuild -workspace AltStore.xcworkspace \
+            -scheme AltStore \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-ios \
+            IPHONEOS_DEPLOYMENT_TARGET=17.4 \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: 4. Update Info.plist Versions to 2.3.4 (76)
+        run: |
+          APP_PATH="build-ios/Build/Products/Release-iphoneos/AltStore.app"
+          
+          # Update main app Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.3.4" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 76" "$APP_PATH/Info.plist"
+          
+          # Update all app extension Info.plists
+          for appex in "$APP_PATH"/PlugIns/*.appex; do
+            if [ -f "$appex/Info.plist" ]; then
+              /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.3.4" "$appex/Info.plist"
+              /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 76" "$appex/Info.plist"
+            fi
+          done
+
+      - name: 5. Ad-Hoc Sign & Package IPA
+        run: |
+          APP_PATH="build-ios/Build/Products/Release-iphoneos/AltStore.app"
+          
+          # 1. Sign all frameworks (in main app and inside any extensions)
+          find "$APP_PATH" -name "*.framework" -exec codesign -f -s - {} +
+          
+          # 2. Sign app extensions (e.g., AltWidget)
+          for appex in "$APP_PATH"/PlugIns/*.appex; do
+            if [ -d "$appex" ]; then
+              codesign -f -s - --entitlements AltWidget/AltWidgetExtension.entitlements "$appex"
+            fi
+          done
+          
+          # 3. Sign main AltStore.app
+          codesign -f -s - --entitlements AltStore/AltStore.entitlements "$APP_PATH"
+          
+          # 4. Package into Payload and zip as .ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry AltStore-2.3.4.ipa Payload
+
+      - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AltServer-macOS
-          path: build/Build/Products/Release/AltServer.app
+          name: AltStore-Builds
+          path: |
+            build/Build/Products/Release/AltServer.app
+            AltStore-2.3.4.ipa
